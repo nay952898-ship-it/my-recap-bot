@@ -201,21 +201,5 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         start_str = format_ass_time(curr_time)
         end_str = format_ass_time(curr_time + dur)
         clean_c = c.replace("\n", " ")
-        events.append(f"Dialogue: 0,{start_str},{end_str},Default,,0,0,0,,{{\\pos(360,{sub_center_y})}}{clean_c}")
-        curr_time += dur
+        events.append(f"Dialogue
 
-    with open(ass_path, "w", encoding="utf-8") as f:
-        f.write(ass_header + "\n".join(events))
-
-def get_duration(file_path):
-    cmd = [
-        "ffprobe", "-v", "error", "-show_entries",
-        "format=duration", "-of", "default=noprint_wrappers=1:nokey=1", file_path
-    ]
-    result = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-    return float(result.stdout.strip())
-
-def prepare_9_16_base(raw_video, base_916_path):
-    cmd = [
-        "ffmpeg
-    
