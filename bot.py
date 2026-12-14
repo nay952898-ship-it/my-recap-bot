@@ -1,5 +1,6 @@
 import os
 import re
+import json
 import time
 import uuid
 import asyncio
@@ -24,7 +25,7 @@ WATERMARK_PATH = "/tmp/watermark.png"
 
 @app.route('/')
 def home():
-    return "Auto Video Recap Bot (9:16 + Blur + Yellow MM Sub + Watermark) is running!"
+    return "Auto Video Recap Bot (AI Auto-Detect Subtitle Blur + 9:16 + Watermark) is running!"
 
 def download_video_and_info(url, output_path):
     ydl_opts = {
@@ -52,8 +53,7 @@ def format_ass_time(seconds):
     cs = int((seconds - int(seconds)) * 100)
     return f"{h}:{m:02d}:{s:02d}.{cs:02d}"
 
-def split_burmese_chunks(text, max_chars=38):
-    # မြန်မာစာကြောင်းရှည်တွေကို စာတန်းထိုး အကွက်ထဲ အံကိုက်ဝင်အောင် ပိုင်းပေးမည်
+def split_burmese_chunks(text, max_chars=34):
     raw_parts = re.split(r'(?<=[။၊\n])|\s+', text)
     chunks = []
     current = ""
@@ -70,7 +70,7 @@ def split_burmese_chunks(text, max_chars=38):
         chunks.append(current.strip())
     return chunks if chunks else [text]
 
-async def generate_tts_and_ass(text, audio_path, ass_path):
+async def generate_tts_and_ass(text, audio_path, ass_path, sub_center_y):
     communicate = edge_tts.Communicate(text, BURMESE_VOICE, rate="+8%")
     word_timings = []
 
@@ -83,9 +83,7 @@ async def generate_tts_and_ass(text, audio_path, ass_path):
                 dur_sec = chunk["duration"] / 10_000_000
                 word_timings.append((start_sec, start_sec + dur_sec, chunk["text"]))
 
-    # ASS Subtitle ဖိုင် တည်ဆောက်ခြင်း (720x1280 9:16 အတွက် အဝါရောင်စာသား + Blur အကွက်ပေါ် အံကိုက်)
-    # PrimaryColour: &H0000FFFF (BGR format -> အဝါရောင်တောက်တောက်)
-    # MarginV=245 -> အောက်ခြေက Blur ဖုံးထားတဲ့ Y=930..1080 အကွက်အလယ်တည့်တည့်မှာ ကျစေရန်
+    # Blur အကွက်ရဲ့ အလယ်တည့်တည့် (360, sub_center_y) မှာ စာတန်းထိုး ကွက်တိပေါ်စေမည်
     ass_header = """[Script Info]
 ScriptType: v4.00+
 PlayResX: 720
@@ -94,13 +92,13 @@ WrapStyle: 1
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Default,Noto Sans Myanmar,34,&H0000FFFF,&H0000FFFF,&H00000000,&H80000000,1,0,0,0,100,100,0,0,1,3,1,2,45,45,245,1
+Style: Default,Noto Sans Myanmar,34,&H0000FFFF,&H0000FFFF,&H00000000,&H80000000,1,0,0,0,100,100,0,0,1,3,1,5,40,40,0,1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 """
     events = []
-    chunks = split_burmese_chunks(text, max_chars=36)
+    chunks = split_burmese_chunks(text, max_chars=34)
 
     if word_timings:
         total_audio_end = word_timings[-1][1] + 0.3
@@ -114,7 +112,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         start_str = format_ass_time(curr_time)
         end_str = format_ass_time(curr_time + dur)
         clean_c = c.replace("\n", " ")
-        events.append(f"Dialogue: 0,{start_str},{end_str},Default,,0,0,0,,{clean_c}")
+        events.append(f"Dialogue: 0,{start_str},{end_str},Default,,0,0,0,,{{\\pos(360,{sub_center_y})}}{clean_c}")
         curr_time += dur
 
     with open(ass_path, "w", encoding="utf-8") as f:
@@ -128,28 +126,33 @@ def get_duration(file_path):
     result = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     return float(result.stdout.strip())
 
-def render_final_video(video_path, audio_path, ass_path, final_path):
+def prepare_9_16_base(raw_video, base_916_path):
+    # မူရင်းဗီဒီယိုကို အရင်ဆုံး 9:16 (720x1280) အဖြစ် ပြောင်းထားမှ Gemini တိုင်းတာတဲ့ နေရာနဲ့ FFmpeg Blur နေရာ တစ်ထပ်တည်း ကျပါမည်
+    cmd = [
+        "ffmpeg", "-y",
+        "-i", raw_video,
+        "-vf", "scale=720:1280:force_original_aspect_ratio=increase,crop=720:1280,setsar=1",
+        "-c:v", "libx264", "-preset", "ultrafast", "-crf", "24",
+        "-an",
+        base_916_path
+    ]
+    subprocess.run(cmd, check=True)
+
+def render_final_video(base_916_path, audio_path, ass_path, final_path, blur_y, blur_h):
     audio_dur = get_duration(audio_path)
-
-    # 1. Screen Size 9:16 (720x1280) အဖြစ် ပြောင်းမည် (ဘေးသားမဲမပေါ်အောင် Crop/Fill လုပ်မည်)
-    # 2. Original စာတန်းရှိတဲ့ အောက်ခြေအကွက် (x=40, y=930, w=640, h=150) ကို Gaussian Blur နဲ့ ဖုံးမည်
-    # 3. Blur အကွက်ပေါ်မှာ မြန်မာစာတန်းထိုး အဝါရောင် (.ass) ကပ်မည်
-    # 4. Watermark Photo ပို့ထားရင် ညာဘက်အပေါ်ထောင့်မှာ ထပ်ကပ်မည်
-
     has_watermark = os.path.exists(WATERMARK_PATH)
 
     if has_watermark:
         filter_complex = (
-            "[0:v]scale=720:1280:force_original_aspect_ratio=increase,crop=720:1280,setsar=1[base];"
-            "[base]crop=640:150:40:930,gblur=sigma=22[blurred];"
-            "[base][blurred]overlay=40:930[bg_blur];"
+            f"[0:v]crop=700:{blur_h}:10:{blur_y},gblur=sigma=45,drawbox=x=0:y=0:w=iw:h=ih:color=black@0.38:t=fill[blurred];"
+            f"[0:v][blurred]overlay=10:{blur_y}[bg_blur];"
             f"[bg_blur]ass={ass_path}[subbed];"
             "[1:v]scale=130:-1[wm];"
             "[subbed][wm]overlay=W-w-25:40[outv]"
         )
         cmd = [
             "ffmpeg", "-y",
-            "-stream_loop", "-1", "-i", video_path,
+            "-stream_loop", "-1", "-i", base_916_path,
             "-i", WATERMARK_PATH,
             "-i", audio_path,
             "-filter_complex", filter_complex,
@@ -162,14 +165,13 @@ def render_final_video(video_path, audio_path, ass_path, final_path):
         ]
     else:
         filter_complex = (
-            "[0:v]scale=720:1280:force_original_aspect_ratio=increase,crop=720:1280,setsar=1[base];"
-            "[base]crop=640:150:40:930,gblur=sigma=22[blurred];"
-            "[base][blurred]overlay=40:930[bg_blur];"
+            f"[0:v]crop=700:{blur_h}:10:{blur_y},gblur=sigma=45,drawbox=x=0:y=0:w=iw:h=ih:color=black@0.38:t=fill[blurred];"
+            f"[0:v][blurred]overlay=10:{blur_y}[bg_blur];"
             f"[bg_blur]ass={ass_path}[outv]"
         )
         cmd = [
             "ffmpeg", "-y",
-            "-stream_loop", "-1", "-i", video_path,
+            "-stream_loop", "-1", "-i", base_916_path,
             "-i", audio_path,
             "-filter_complex", filter_complex,
             "-map", "[outv]",
@@ -184,54 +186,77 @@ def render_final_video(video_path, audio_path, ass_path, final_path):
 
 def process_recap_pipeline(chat_id, status_msg_id, raw_video, context_text):
     job_id = str(uuid.uuid4())[:8]
+    base_916 = f"/tmp/base916_{job_id}.mp4"
     tts_audio = f"/tmp/voice_{job_id}.mp3"
     ass_file = f"/tmp/sub_{job_id}.ass"
     final_video = f"/tmp/final_{job_id}.mp4"
     uploaded_video = None
 
     try:
-        video_dur = get_duration(raw_video)
+        bot.edit_message_text("📐 ၂/၄ - 9:16 ပြောင်းပြီး မူရင်းစာတန်း နေရာကို AI နဲ့ တိုင်းတာနေပါတယ်...", chat_id, status_msg_id)
+        prepare_9_16_base(raw_video, base_916)
+
+        video_dur = get_duration(base_916)
         target_words = max(120, min(350, int(video_dur * 3.8)))
 
-        bot.edit_message_text("👀 ၂/၄ - Gemini AI က ဗီဒီယိုထဲက ဇာတ်ကွက်တွေကို ကြည့်ပြီး Script ရေးနေပါတယ်...", chat_id, status_msg_id)
-
-        uploaded_video = client.files.upload(file=raw_video)
+        uploaded_video = client.files.upload(file=base_916)
         while uploaded_video.state.name == "PROCESSING":
             time.sleep(2)
             uploaded_video = client.files.get(name=uploaded_video.name)
 
         prompt = f"""
-        မင်းဟာ TikTok နဲ့ YouTube Shorts အတွက် နာမည်ကြီး Movie/Drama Recap Narrator (ဇာတ်လမ်းပြောပြသူ) တစ်ယောက် ဖြစ်တယ်။
-        အခု ပူးတွဲပေးထားတဲ့ ဗီဒီယိုဖိုင်ကို အစအဆုံး သေချာကြည့်ပြီး အထဲမှာ ပါတဲ့ စာတန်းထိုး (Subtitles) တွေနဲ့ ဇာတ်ကွက်တွေအတိုင်း မြန်မာစကားပြောဟန် (Storytelling) နဲ့ တိုက်ရိုက် ပြန်ပြောပြပေးပါ။
+        မင်းဟာ TikTok နဲ့ YouTube Shorts အတွက် Movie/Drama Recap Narrator ဖြစ်သလို ဗီဒီယိုထဲက မူရင်းစာတန်း နေရာကို အတိအကျ တိုင်းတာပေးရမယ့်သူ ဖြစ်တယ်။
+        ပူးတွဲပေးထားတဲ့ 9:16 ဗီဒီယိုကို အစအဆုံး ကြည့်ပြီး အောက်ပါ JSON format တစ်ခုတည်းကိုပဲ တိတိကျကျ ပြန်ပေးပါ (Markdown ```json မထည့်ပါနဲ့):
 
-        အပိုအချက်အလက် (ရှိခဲ့လျှင်): {context_text}
+        {{
+          "sub_top_percent": 72,
+          "sub_bottom_percent": 86,
+          "script": "မြန်မာလို စကားပြော Recap Script အပြည့်အစုံ"
+        }}
 
-        လုံးဝ လိုက်နာရမည့် စည်းကမ်းချက်များ:
-        1. ဗီဒီယိုထဲမှာ တကယ်မြင်ရတဲ့ အဖြစ်အပျက်၊ ဇာတ်ကောင်တွေရဲ့ လုပ်ရပ်နဲ့ စကားပြောတွေကိုပဲ တိုက်ရိုက် ပြောပြပါ။
-        2. "တရုတ်ကားချစ်သူတွေအတွက်"၊ "သရုပ်ဆောင်ချက် ပီပြင်လွန်းလို့"၊ "အမိုက်စား ဇာတ်လမ်းလေးနဲ့ မိတ်ဆက်ပေးချင်ပါတယ်" ဆိုတဲ့ ယေဘုယျ ကြော်ငြာစာသားတွေ လုံးဝ (လုံးဝ) မထည့်ပါနဲ့။
-        3. ပထမဆုံး စာကြောင်းမှာတင် ကြည့်ရှုသူ စိတ်ဝင်စားသွားမယ့် ဇာတ်ကွက် Hook နဲ့ တန်းစပါ။
-        4. ဗီဒီယိုအရှည် ({int(video_dur)} စက္ကန့်) နဲ့ ကိုက်ညီအောင် မြန်မာစာလုံးရေ {target_words} လုံးခန့် ရေးပါ။
-        5. ခေါင်းစဉ်တွေ၊ Bullet point တွေ၊ Emoji တွေ၊ [Hook] ဆိုတဲ့ ကွင်းစကွင်းပိတ်တွေ မထည့်ပါနဲ့။ အသံထွက်ဖတ်မယ့် စကားပြောစာသားသက်သက်ပဲ ရေးပါ။
+        တိုင်းတာရမည့် စည်းကမ်းချက်များ:
+        1. sub_top_percent နဲ့ sub_bottom_percent: ဗီဒီယို မျက်နှာပြင် အပေါ်ဆုံး (0) မှ အောက်ဆုံး (100) အတွင်း မူရင်း စကားပြောစာတန်းထိုး (Subtitles) တွေ ပေါ်နေတဲ့ နေရာရဲ့ အပေါ်ဆုံးရာခိုင်နှုန်း (sub_top_percent) နဲ့ အောက်ဆုံးရာခိုင်နှုန်း (sub_bottom_percent) ကို အတိအကျ ရှာပေးပါ (စာတန်း အပေါ်အောက် လုံးဝ မလွတ်ရအောင် အပေါ် ၃%၊ အောက် ၃% ပိုချဲ့ပေးပါ)။ မူရင်းစာတန်း လုံးဝ မပါရင် sub_top_percent=74, sub_bottom_percent=88 လို့ ထည့်ပါ။
+        2. script: ဗီဒီယိုထဲမှာ တကယ်မြင်ရတဲ့ အဖြစ်အပျက်နဲ့ စကားပြောတွေအတိုင်း မြန်မာစကားပြောဟန် (Storytelling) နဲ့ ရေးပါ။ "တရုတ်ကားချစ်သူတွေအတွက်" ဆိုတဲ့ ကြော်ငြာစာသားတွေ လုံးဝ မထည့်ပါနဲ့။ ပထမစာကြောင်းမှာတင် Hook နဲ့ တန်းစပြီး စာလုံးရေ {target_words} လုံးခန့် ရေးပါ။ ခေါင်းစဉ်/Emoji/ကွင်းစကွင်းပိတ် မထည့်ပါနဲ့။
+
+        အပိုအချက်အလက်: {context_text}
         """
 
         response = client.models.generate_content(
             model='gemini-3.5-flash-lite',
             contents=[uploaded_video, prompt],
         )
-        script_text = response.text.strip()
+
+        raw_res = response.text.strip()
+        raw_res = re.sub(r'^```json\s*|\s*```$', '', raw_res).strip()
+
+        try:
+            data = json.loads(raw_res)
+            top_pct = max(5, min(85, int(data.get("sub_top_percent", 74))))
+            bot_pct = max(top_pct + 10, min(98, int(data.get("sub_bottom_percent", 88))))
+            script_text = data.get("script", "").strip()
+        except Exception:
+            top_pct, bot_pct = 74, 88
+            script_text = raw_res
+
+        # 1280px အမြင့်ပေါ်မူတည်ပြီး Blur အကွက် Y နေရာနဲ့ အမြင့်ကို အတိအကျ တွက်ချက်မည်
+        blur_y = int((top_pct / 100.0) * 1280)
+        blur_h = max(130, int(((bot_pct - top_pct) / 100.0) * 1280))
+        if blur_y + blur_h > 1270:
+            blur_y = 1270 - blur_h
+        sub_center_y = blur_y + (blur_h // 2)
 
         bot.edit_message_text("🎙️ ၃/၄ - မြန်မာ AI အသံနဲ့ စာတန်းထိုး ဖန်တီးနေပါတယ်...", chat_id, status_msg_id)
-        asyncio.run(generate_tts_and_ass(script_text, tts_audio, ass_file))
+        asyncio.run(generate_tts_and_ass(script_text, tts_audio, ass_file, sub_center_y))
 
-        bot.edit_message_text("🎬 ၄/၄ - 9:16 ဗီဒီယို + Blur + စာတန်းထိုး + Watermark တွဲဆက်နေပါတယ်...", chat_id, status_msg_id)
-        render_final_video(raw_video, tts_audio, ass_file, final_video)
+        bot.edit_message_text("🎬 ၄/၄ - မူရင်းစာတန်းအပေါ် Blur + မြန်မာစာတန်းထိုး + Watermark တွဲဆက်နေပါတယ်...", chat_id, status_msg_id)
+        render_final_video(base_916, tts_audio, ass_file, final_video, blur_y, blur_h)
 
         bot.edit_message_text("📤 ဗီဒီယို အပြီးသတ်ပါပြီ! Telegram ထဲ ပို့ပေးနေပါတယ်...", chat_id, status_msg_id)
         with open(final_video, 'rb') as video_file:
             bot.send_video(
                 chat_id,
                 video_file,
-                caption=f"✅ ရေခဲ Recaps (9:16 Ready)\n\n📝 Script:\n{script_text[:800]}"
+                caption=f"✅ ရေခဲ Recaps (Auto Blur Y: {blur_y}px)\n\n📝 Script:\n{script_text[:800]}"
             )
         bot.delete_message(chat_id, status_msg_id)
 
@@ -244,7 +269,7 @@ def process_recap_pipeline(chat_id, status_msg_id, raw_video, context_text):
                 client.files.delete(name=uploaded_video.name)
             except Exception:
                 pass
-        for f in [raw_video, tts_audio, ass_file, final_video]:
+        for f in [raw_video, base_916, tts_audio, ass_file, final_video]:
             if os.path.exists(f):
                 os.remove(f)
 
@@ -253,7 +278,7 @@ def send_welcome(message):
     wm_status = "✅ Watermark ပုံ ထည့်ထားပြီး" if os.path.exists(WATERMARK_PATH) else "⚠️ Watermark ပုံ မထည့်ရသေး (Logo ပုံကို Photo အနေနဲ့ တစ်ခါပို့ထားပါ)"
     bot.reply_to(
         message,
-        f"မင်္ဂလာပါ! Auto Recap Bot (9:16 + Blur + Yellow Sub)\n"
+        f"မင်္ဂလာပါ! Auto Recap Bot (AI Auto-Blur + Yellow Sub + 9:16)\n"
         f"Watermark Status: {wm_status}\n\n"
         "📌 အသုံးပြုနည်း:\n"
         "• Logo ပုံကို Photo အနေနဲ့ အရင်ပို့ထားပါ (Watermark အဖြစ် သိမ်းထားပေးမည်)။\n"
