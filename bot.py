@@ -6,6 +6,7 @@ import uuid
 import asyncio
 import subprocess
 import threading
+import requests
 from flask import Flask
 import telebot
 from google import genai
@@ -25,9 +26,44 @@ WATERMARK_PATH = "/tmp/watermark.png"
 
 @app.route('/')
 def home():
-    return "Auto Video Recap Bot (AI Auto-Detect Subtitle Blur + 9:16 + Watermark) is running!"
+    return "Auto Video Recap Bot (TikTok/Douyin API + AI Auto-Blur + 9:16 + Watermark) is running!"
+
+def download_via_tikwm(url, output_path):
+    # TikTok နဲ့ Douyin Link တွေကို Watermark မပါဘဲ တိုက်ရိုက်ဆွဲပေးမည်
+    api_url = "https://www.tikwm.com/api/"
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
+    }
+    resp = requests.post(api_url, data={"url": url, "hd": 1}, headers=headers, timeout=30)
+    data = resp.json()
+
+    if data.get("code") != 0 or not data.get("data"):
+        raise Exception(f"TikWM API Error: {data.get('msg', 'Unknown error')}")
+
+    vid_data = data["data"]
+    video_url = vid_data.get("hdplay") or vid_data.get("play")
+    if not video_url:
+        raise Exception("No downloadable video URL returned from TikWM")
+
+    if video_url.startswith("/"):
+        video_url = "https://www.tikwm.com" + video_url
+
+    vid_resp = requests.get(video_url, headers=headers, stream=True, timeout=60)
+    vid_resp.raise_for_status()
+    with open(output_path, "wb") as f:
+        for chunk in vid_resp.iter_content(chunk_size=8192):
+            if chunk:
+                f.write(chunk)
+
+    title = vid_data.get("title", "")
+    return f"Title: {title}"
 
 def download_video_and_info(url, output_path):
+    is_tiktok_or_douyin = any(domain in url.lower() for domain in ["tiktok.com", "douyin.com", "iesdouyin.com"])
+
+    if is_tiktok_or_douyin:
+        return download_via_tikwm(url, output_path)
+
     ydl_opts = {
         'format': 'bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/best[height<=1080][ext=mp4]/best',
         'outtmpl': output_path,
@@ -83,7 +119,6 @@ async def generate_tts_and_ass(text, audio_path, ass_path, sub_center_y):
                 dur_sec = chunk["duration"] / 10_000_000
                 word_timings.append((start_sec, start_sec + dur_sec, chunk["text"]))
 
-    # Blur အကွက်ရဲ့ အလယ်တည့်တည့် (360, sub_center_y) မှာ စာတန်းထိုး ကွက်တိပေါ်စေမည်
     ass_header = """[Script Info]
 ScriptType: v4.00+
 PlayResX: 720
@@ -127,7 +162,6 @@ def get_duration(file_path):
     return float(result.stdout.strip())
 
 def prepare_9_16_base(raw_video, base_916_path):
-    # မူရင်းဗီဒီယိုကို အရင်ဆုံး 9:16 (720x1280) အဖြစ် ပြောင်းထားမှ Gemini တိုင်းတာတဲ့ နေရာနဲ့ FFmpeg Blur နေရာ တစ်ထပ်တည်း ကျပါမည်
     cmd = [
         "ffmpeg", "-y",
         "-i", raw_video,
@@ -238,7 +272,6 @@ def process_recap_pipeline(chat_id, status_msg_id, raw_video, context_text):
             top_pct, bot_pct = 74, 88
             script_text = raw_res
 
-        # 1280px အမြင့်ပေါ်မူတည်ပြီး Blur အကွက် Y နေရာနဲ့ အမြင့်ကို အတိအကျ တွက်ချက်မည်
         blur_y = int((top_pct / 100.0) * 1280)
         blur_h = max(130, int(((bot_pct - top_pct) / 100.0) * 1280))
         if blur_y + blur_h > 1270:
@@ -278,11 +311,11 @@ def send_welcome(message):
     wm_status = "✅ Watermark ပုံ ထည့်ထားပြီး" if os.path.exists(WATERMARK_PATH) else "⚠️ Watermark ပုံ မထည့်ရသေး (Logo ပုံကို Photo အနေနဲ့ တစ်ခါပို့ထားပါ)"
     bot.reply_to(
         message,
-        f"မင်္ဂလာပါ! Auto Recap Bot (AI Auto-Blur + Yellow Sub + 9:16)\n"
+        f"မင်္ဂလာပါ! Auto Recap Bot (TikTok/Douyin + AI Auto-Blur + 9:16)\n"
         f"Watermark Status: {wm_status}\n\n"
         "📌 အသုံးပြုနည်း:\n"
         "• Logo ပုံကို Photo အနေနဲ့ အရင်ပို့ထားပါ (Watermark အဖြစ် သိမ်းထားပေးမည်)။\n"
-        "• ပြီးရင် Bilibili/TikTok Link (သို့) ဗီဒီယိုဖိုင် (MP4) ပို့လိုက်ပါ။"
+        "• ပြီးရင် TikTok / Douyin / Bilibili Link (သို့) ဗီဒီယိုဖိုင် (MP4) ပို့လိုက်ပါ။"
     )
 
 @bot.message_handler(content_types=['photo'])
