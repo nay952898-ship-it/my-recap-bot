@@ -257,5 +257,143 @@ def process_recap_pipeline(chat_id, status_msg_id, raw_video, context_text):
         prepare_9_16_base(raw_video, base_916)
 
         video_dur = get_duration(base_916)
-        target_words = max(
+        target_words = max(120, min(350, int(video_dur * 3.8)))
 
+        uploaded_video = client.files.upload(file=base_916)
+        while uploaded_video.state.name == "PROCESSING":
+            time.sleep(2)
+            uploaded_video = client.files.get(name=uploaded_video.name)
+
+        prompt = (
+            "မင်းဟာ TikTok နဲ့ YouTube Shorts အတွက် Movie/Drama Recap Narrator ဖြစ်သလို ဗီဒီယိုထဲက မူရင်းစာတန်း နေရာကို အတိအကျ တိုင်းတာပေးရမယ့်သူ ဖြစ်တယ်။\n"
+            "ပူးတွဲပေးထားတဲ့ 9:16 ဗီဒီယိုကို အစအဆုံး ကြည့်ပြီး အောက်ပါ JSON format တစ်ခုတည်းကိုပဲ တိတိကျကျ ပြန်ပေးပါ (Markdown ```json မထည့်ပါနဲ့):\n"
+            '{"sub_top_percent": 72, "sub_bottom_percent": 86, "script": "မြန်မာလို စကားပြော Recap Script အပြည့်အစုံ"}\n\n'
+            "စည်းကမ်းချက်များ:\n"
+            "1. sub_top_percent နဲ့ sub_bottom_percent: ဗီဒီယို မျက်နှာပြင် အပေါ်ဆုံး (0) မှ အောက်ဆုံး (100) အတွင်း မူရင်းစာတန်း ပေါ်နေတဲ့ နေရာရဲ့ အပေါ်ဆုံးရာခိုင်နှုန်း (sub_top_percent) နဲ့ အောက်ဆုံးရာခိုင်နှုန်း (sub_bottom_percent) ကို အတိအကျ ရှာပေးပါ (အပေါ် ၃%၊ အောက် ၃% ပိုချဲ့ပေးပါ)။ စာတန်းမပါရင် 74 နဲ့ 88 ထည့်ပါ။\n"
+            f"2. script: ဗီဒီယိုထဲက ဇာတ်ကွက်အတိုင်း မြန်မာစကားပြောဟန်နဲ့ စာလုံးရေ {target_words} လုံးခန့် ရေးပါ။ ကြော်ငြာစာသား/ခေါင်းစဉ်/Emoji မထည့်ပါနဲ့။\n"
+            f"အပိုအချက်အလက်: {context_text}"
+        )
+
+        response = client.models.generate_content(
+            model='gemini-3.5-flash-lite',
+            contents=[uploaded_video, prompt],
+        )
+
+        raw_res = re.sub(r'^```json\s*|\s*```$', '', response.text.strip()).strip()
+
+        try:
+            data = json.loads(raw_res)
+            top_pct = max(5, min(85, int(data.get("sub_top_percent", 74))))
+            bot_pct = max(top_pct + 10, min(98, int(data.get("sub_bottom_percent", 88))))
+            script_text = data.get("script", "").strip()
+        except Exception:
+            top_pct, bot_pct = 74, 88
+            script_text = raw_res
+
+        blur_y = int((top_pct / 100.0) * 1280)
+        blur_h = max(130, int(((bot_pct - top_pct) / 100.0) * 1280))
+        if blur_y + blur_h > 1270:
+            blur_y = 1270 - blur_h
+        sub_center_y = blur_y + (blur_h // 2)
+
+        bot.edit_message_text("🎙️ ၃/၄ - မြန်မာ AI အသံနဲ့ စာတန်းထိုး ဖန်တီးနေပါတယ်...", chat_id, status_msg_id)
+        asyncio.run(generate_tts_and_ass(script_text, tts_audio, ass_file, sub_center_y))
+
+        bot.edit_message_text("🎬 ၄/၄ - Blur + မြန်မာစာတန်းထိုး + Watermark တွဲဆက်နေပါတယ်...", chat_id, status_msg_id)
+        render_final_video(base_916, tts_audio, ass_file, final_video, blur_y, blur_h)
+
+        bot.edit_message_text("📤 ဗီဒီယို အပြီးသတ်ပါပြီ! Telegram ထဲ ပို့ပေးနေပါတယ်...", chat_id, status_msg_id)
+        with open(final_video, 'rb') as video_file:
+            bot.send_video(
+                chat_id,
+                video_file,
+                caption=f"✅ ရေခဲ Recaps (Auto Blur Y: {blur_y}px)\n\n📝 Script:\n{script_text[:800]}"
+            )
+        bot.delete_message(chat_id, status_msg_id)
+
+    except Exception as e:
+        bot.edit_message_text(f"❌ Error တက်သွားပါတယ်: {str(e)}", chat_id, status_msg_id)
+
+    finally:
+        if uploaded_video:
+            try:
+                client.files.delete(name=uploaded_video.name)
+            except Exception:
+                pass
+        for f in [raw_video, base_916, tts_audio, ass_file, final_video]:
+            if os.path.exists(f):
+                os.remove(f)
+
+@bot.message_handler(commands=['start'])
+def send_welcome(message):
+    wm_status = "✅ Watermark ပုံ ထည့်ထားပြီး" if os.path.exists(WATERMARK_PATH) else "⚠️ Watermark ပုံ မထည့်ရသေး (Logo ပုံကို Photo အနေနဲ့ တစ်ခါပို့ထားပါ)"
+    bot.reply_to(
+        message,
+        f"မင်္ဂလာပါ! Auto Recap Bot (Douyin/TikTok Multi-API + AI Auto-Blur)\n"
+        f"Watermark Status: {wm_status}\n\n"
+        "📌 အသုံးပြုနည်း:\n"
+        "• Logo ပုံကို Photo အနေနဲ့ အရင်ပို့ထားပါ (Watermark အဖြစ် သိမ်းထားပေးမည်)။\n"
+        "• ပြီးရင် Douyin / TikTok / Bilibili Link (သို့) ဗီဒီယိုဖိုင် (MP4) ပို့လိုက်ပါ။"
+    )
+
+@bot.message_handler(content_types=['photo'])
+def handle_watermark_photo(message):
+    try:
+        file_info = bot.get_file(message.photo[-1].file_id)
+        downloaded_file = bot.download_file(file_info.file_path)
+        with open(WATERMARK_PATH, 'wb') as f:
+            f.write(downloaded_file)
+        bot.reply_to(message, "✅ Watermark Photo ကို အောင်မြင်စွာ သိမ်းဆည်းလိုက်ပါပြီ!")
+    except Exception as e:
+        bot.reply_to(message, f"❌ Watermark သိမ်းရာတွင် Error တက်ပါတယ်: {str(e)}")
+
+@bot.message_handler(content_types=['video'])
+def handle_uploaded_video(message):
+    status_msg = bot.reply_to(message, "⏳ ၁/၄ - ပို့လိုက်တဲ့ ဗီဒီယိုဖိုင်ကို လက်ခံရယူနေပါတယ်...")
+    job_id = str(uuid.uuid4())[:8]
+    raw_video = f"/tmp/raw_{job_id}.mp4"
+    caption_text = message.caption if message.caption else ""
+
+    try:
+        file_info = bot.get_file(message.video.file_id)
+        downloaded_file = bot.download_file(file_info.file_path)
+        with open(raw_video, 'wb') as new_file:
+            new_file.write(downloaded_file)
+
+        process_recap_pipeline(message.chat.id, status_msg.message_id, raw_video, caption_text)
+    except Exception as e:
+        bot.edit_message_text(f"❌ ဗီဒီယို ဖိုင်ယူရာတွင် Error တက်ပါတယ်: {str(e)}", message.chat.id, status_msg.message_id)
+
+@bot.message_handler(func=lambda message: True)
+def handle_link(message):
+    raw_text = message.text.strip()
+    url_match = re.search(r'https?://[^\s]+', raw_text)
+
+    if not url_match:
+        bot.reply_to(message, "ကျေးဇူးပြုပြီး Video Link (သို့) ဗီဒီယိုဖိုင် (MP4) ပို့ပေးပါ။")
+        return
+
+    clean_url = url_match.group(0)
+    job_id = str(uuid.uuid4())[:8]
+    raw_video = f"/tmp/raw_{job_id}.mp4"
+
+    status_msg = bot.reply_to(message, "⏳ ၁/၄ - ဗီဒီယို ဒေါင်းလုဒ်ဆွဲနေပါတယ်...")
+
+    try:
+        video_meta = download_video_and_info(clean_url, raw_video)
+        context_text = f"User Text: {raw_text}\n{video_meta}"
+        process_recap_pipeline(message.chat.id, status_msg.message_id, raw_video, context_text)
+    except Exception as e:
+        if os.path.exists(raw_video):
+            os.remove(raw_video)
+        bot.edit_message_text(f"❌ Link ဒေါင်းမရပါ (ဗီဒီယိုဖိုင် တိုက်ရိုက်ပို့ကြည့်ပါ): {str(e)}", message.chat.id, status_msg.message_id)
+
+def run_bot():
+    bot.remove_webhook()
+    time.sleep(2)
+    bot.infinity_polling(skip_pending=True)
+
+if __name__ == "__main__":
+    threading.Thread(target=run_bot).start()
+    port = int(os.environ.get("PORT", 10000))
+    app.run(host="0.0.0.0", port=port)
