@@ -1,4 +1,5 @@
 import os
+import re
 import threading
 from flask import Flask
 import telebot
@@ -21,38 +22,47 @@ def extract_video_info(url):
         'quiet': True,
         'no_warnings': True,
         'skip_download': True,
-        'writesubtitles': True,
-        'writeautomaticsub': True,
     }
     try:
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
             info = ydl.extract_info(url, download=False)
-            title = info.get('title', 'No Title')
+            title = info.get('title', '')
             description = info.get('description', '')[:1500]
             return f"Title: {title}\nDescription: {description}"
-    except Exception as e:
-        return f"Link: {url} (Metadata error: {str(e)})"
+    except Exception:
+        return ""
 
 @bot.message_handler(commands=['start'])
 def send_welcome(message):
-    bot.reply_to(message, "မင်္ဂလာပါ! Recap လုပ်ချင်တဲ့ Video Link ကို ပို့ပေးလိုက်ပါ။")
+    bot.reply_to(
+        message,
+        "မင်္ဂလာပါ! YouTube, TikTok, Bilibili Link (သို့) Douyin က Copy ကူးလာတဲ့ စာသားနဲ့ Link တစ်ခုလုံးကို ပို့ပေးလိုက်ပါ။"
+    )
 
 @bot.message_handler(func=lambda message: True)
 def handle_link(message):
-    text = message.text.strip()
-    if not text.startswith("http"):
-        bot.reply_to(message, "ကျေးဇူးပြုပြီး မှန်ကန်တဲ့ Video Link (http/https) ပို့ပေးပါ။")
+    raw_text = message.text.strip()
+    url_match = re.search(r'https?://[^\s]+', raw_text)
+
+    if not url_match and len(raw_text) < 10:
+        bot.reply_to(message, "ကျေးဇူးပြုပြီး Video Link (သို့) ဇာတ်လမ်းအကျဉ်း ပို့ပေးပါ။")
         return
 
-    wait_msg = bot.reply_to(message, "⏳ ဗီဒီယို အချက်အလက်ယူပြီး Gemini AI နဲ့ Hook & Recap Script ရေးနေပါတယ်...")
+    wait_msg = bot.reply_to(message, "⏳ အချက်အလက်ယူပြီး Gemini AI နဲ့ Hook & Recap Script ရေးနေပါတယ်...")
 
-    video_data = extract_video_info(text)
+    video_data = ""
+    if url_match:
+        clean_url = url_match.group(0)
+        video_data = extract_video_info(clean_url)
 
     prompt = f"""
     မင်းဟာ TikTok နဲ့ YouTube Shorts အတွက် လူကြိုက်များတဲ့ Movie/Drama Recap Script ရေးပေးရမယ့် ကျွမ်းကျင်သူ ဖြစ်တယ်။
-    အောက်ပါ ဗီဒီယို အချက်အလက်တွေကို အခြေခံပြီး မြန်မာလို ဆွဲဆောင်မှုရှိတဲ့ Recap Script တစ်ခု ရေးပေးပါ။
+    အောက်ပါ ဗီဒီယို အချက်အလက် (သို့) တရုတ်/အင်္ဂလိပ် ခေါင်းစဉ်နဲ့ အညွှန်းကို အခြေခံပြီး မြန်မာလို ဆွဲဆောင်မှုရှိတဲ့ Recap Script တစ်ခု ရေးပေးပါ။
 
-    Video Info:
+    User Sent Text:
+    {raw_text}
+
+    Extracted Metadata:
     {video_data}
 
     လိုအပ်ချက်များ:
@@ -63,7 +73,7 @@ def handle_link(message):
 
     try:
         response = client.models.generate_content(
-            model='gemini-2.5-flash',
+            model='gemini-3.5-flash-lite',
             contents=prompt,
         )
         bot.edit_message_text(
@@ -85,4 +95,3 @@ if __name__ == "__main__":
     threading.Thread(target=run_bot).start()
     port = int(os.environ.get("PORT", 10000))
     app.run(host="0.0.0.0", port=port)
-  
