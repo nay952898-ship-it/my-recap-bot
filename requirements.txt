@@ -3,4 +3,5 @@ google-genai
 yt-dlp
 flask
 edge-tts
+requests
 
