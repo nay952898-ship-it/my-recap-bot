@@ -1,0 +1,5 @@
+pyTelegramBotAPI
+google-genai
+yt-dlp
+flask
+
